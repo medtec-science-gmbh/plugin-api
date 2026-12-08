@@ -1,28 +1,66 @@
-name: Publish package to the Maven Central Repository
+name: Publish package to Maven Central
 
 on:
+  workflow_dispatch:
   release:
-    types: [created]
+    types: [published]
+
+permissions:
+  contents: read
+
 jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
-      - name: Configure GPG Key
-        run: | 
-          echo -n "$GPG_SIGNING_KEY" | base64 --decode | gpg --import
-        env: 
-          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
-      - name: Set up Maven Central Repository
-        uses: actions/setup-java@v2
+      - uses: actions/checkout@v4
         with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
           java-version: '11'
-          distribution: 'adopt'
-          server-id: ossrh
-          server-username: MAVEN_USERNAME
-          server-password: MAVEN_PASSWORD
-      - name: Publish package
-        run: mvn clean deploy
+          cache: maven
+          server-id: central
+          server-username: CENTRAL_USERNAME
+          server-password: CENTRAL_TOKEN
+
+      - name: Import signing key
         env:
-          MAVEN_USERNAME: ${{ secrets.OSSRH_USERNAME }}
-          MAVEN_PASSWORD: ${{ secrets.OSSRH_TOKEN }}
+          GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
+          GPG_FINGERPRINT: ${{ vars.GPG_FINGERPRINT }}
+        run: |
+          set -euo pipefail
+          : "${GPG_SIGNING_KEY:?Missing GPG_SIGNING_KEY}"
+          : "${GPG_FINGERPRINT:?Missing GPG_FINGERPRINT}"
+          printf '%s' "$GPG_SIGNING_KEY" | base64 --decode | gpg --batch --import
+          gpg --batch --list-secret-keys "$GPG_FINGERPRINT"
+
+      - name: Verify signatures without upload
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GPG_FINGERPRINT: ${{ vars.GPG_FINGERPRINT }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          ./mvnw -B -Prelease "-Dgpg.keyname=$GPG_FINGERPRINT" clean verify
+          for file in target/*.jar.asc target/*.pom.asc; do
+            gpg --batch --verify "$file" "${file%.asc}"
+          done
+
+      - name: Upload to Maven Central
+        if: github.event_name == 'release' && !github.event.release.prerelease
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          GPG_FINGERPRINT: ${{ vars.GPG_FINGERPRINT }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          CENTRAL_USERNAME: ${{ secrets.CENTRAL_USERNAME }}
+          CENTRAL_TOKEN: ${{ secrets.CENTRAL_TOKEN }}
+        run: |
+          set -euo pipefail
+          version=$(./mvnw -q help:evaluate -Dexpression=project.version -DforceStdout)
+          if [[ "$version" == *-SNAPSHOT || "${RELEASE_TAG#v}" != "$version" ]]; then
+            echo "Release tag $RELEASE_TAG does not match a non-SNAPSHOT POM version ($version)."
+            exit 1
+          fi
+          ./mvnw -B -Prelease "-Dgpg.keyname=$GPG_FINGERPRINT" clean deploy
